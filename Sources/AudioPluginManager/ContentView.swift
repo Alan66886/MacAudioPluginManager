@@ -34,10 +34,10 @@ struct ContentView: View {
         } message: {
             Text(store.trashConfirmationMessage)
         }
-        .alert(item: $store.trashReport) { report in
+        .alert(item: $store.removalAlert) { alert in
             Alert(
-                title: Text("无法移到废纸篓"),
-                message: Text(report.message),
+                title: Text(alert.title),
+                message: Text(alert.message),
                 dismissButton: .default(Text("好"))
             )
         }

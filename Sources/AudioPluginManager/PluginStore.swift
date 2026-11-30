@@ -1,33 +1,6 @@
 import Combine
 import Foundation
 
-struct TrashFailure: Identifiable {
-    let id = UUID()
-    let name: String
-    let path: String
-    let reason: String
-    let code: String
-}
-
-struct TrashFailureReport: Identifiable {
-    let id = UUID()
-    let failures: [TrashFailure]
-
-    var message: String {
-        let details = failures.map { failure in
-            """
-            \(failure.name)
-            \(failure.path)
-            \(failure.reason)（\(failure.code)）
-            """
-        }
-
-        return (details + [
-            "提示：/Library 下的插件需要管理员权限；这一版没有实现提权，所以可能无法移动。"
-        ]).joined(separator: "\n\n")
-    }
-}
-
 private struct TrashOutcome {
     let succeeded: [String]
     let failures: [TrashFailure]
@@ -45,7 +18,7 @@ final class PluginStore: ObservableObject {
     @Published var statusText = ""
     @Published var scanWarnings: [String] = []
     @Published var showTrashConfirmation = false
-    @Published var trashReport: TrashFailureReport?
+    @Published var removalAlert: RemovalAlert?
 
     private var scanTask: Task<Void, Never>?
     private var sizeTask: Task<Void, Never>?
@@ -104,10 +77,17 @@ final class PluginStore: ObservableObject {
         }
         let more = selectedRows.count > 8 ? "\n… 等 \(selectedRows.count) 个插件" : ""
 
+        let needsAdmin = selectedRows
+            .flatMap { $0.1 }
+            .contains { RemovalPathPolicy.requiresAdmin(path: $0.path) }
+        let adminNote = needsAdmin
+            ? "\n\n移动 /Library 下的插件会请求一次管理员授权。"
+            : ""
+
         return """
         将 \(formatCount) 个格式（\(selectedRows.count) 个插件）移到废纸篓。
 
-        \(lines.joined(separator: "\n"))\(more)
+        \(lines.joined(separator: "\n"))\(more)\(adminNote)
 
         可以从废纸篓还原。
         """
@@ -203,65 +183,206 @@ final class PluginStore: ObservableObject {
         guard !targets.isEmpty, !isTrashing else { return }
 
         isTrashing = true
-        statusText = "正在移到废纸篓…"
+        statusText = "检查宿主软件…"
         let currentGeneration = generation
 
         Task {
-            let outcome = await Task.detached(priority: .userInitiated) {
-                var succeeded: [String] = []
+            let runningHosts = HostAppDetector.runningHosts()
+            guard self.generation == currentGeneration else { return }
+
+            if !runningHosts.isEmpty {
+                self.isTrashing = false
+                self.statusText = "未移动：请先退出宿主软件"
+                let list = runningHosts.map { "• \($0)" }.joined(separator: "\n")
+                self.removalAlert = RemovalAlert(
+                    title: "请先退出宿主软件",
+                    message: """
+                    检测到以下宿主/DAW 正在运行：
+
+                    \(list)
+
+                    请完全退出后再试。
+                    """
+                )
+                return
+            }
+
+            let requiresAdmin = targets.contains {
+                RemovalPathPolicy.requiresAdmin(path: $0.path)
+            }
+
+            if requiresAdmin {
+                await self.removeWithAdmin(targets: targets, generation: currentGeneration)
+            } else {
+                await self.removeDirectly(targets: targets, generation: currentGeneration)
+            }
+        }
+    }
+
+    private func removeDirectly(targets: [Plugin], generation: UUID) async {
+        statusText = "正在移到废纸篓…"
+
+        let outcome = await Task.detached(priority: .userInitiated) {
+            var succeeded: [String] = []
+            var failures: [TrashFailure] = []
+
+            for plugin in targets {
+                let url = URL(fileURLWithPath: plugin.path)
+                var resultingURL: NSURL?
+
+                do {
+                    try FileManager.default.trashItem(at: url, resultingItemURL: &resultingURL)
+                    succeeded.append(plugin.id)
+                } catch {
+                    let nsError = error as NSError
+                    failures.append(
+                        TrashFailure(
+                            name: "\(plugin.name) · \(plugin.format.rawValue)",
+                            path: plugin.path,
+                            reason: error.localizedDescription,
+                            code: "\(nsError.domain) \(nsError.code)"
+                        )
+                    )
+                }
+            }
+
+            return TrashOutcome(succeeded: succeeded, failures: failures)
+        }.value
+
+        guard self.generation == generation else { return }
+
+        isTrashing = false
+        removeSucceeded(outcome.succeeded)
+
+        if outcome.failures.isEmpty {
+            statusText = "已把 \(outcome.succeeded.count) 个格式移到废纸篓，可从废纸篓还原。"
+            removalAlert = nil
+        } else {
+            statusText = outcome.succeeded.isEmpty
+                ? "未能移动：\(outcome.failures.count) 个格式"
+                : "已移动 \(outcome.succeeded.count) 个格式，另有 \(outcome.failures.count) 个失败。"
+            removalAlert = RemovalAlert(
+                title: outcome.succeeded.isEmpty ? "无法移动插件" : "部分插件未能移动",
+                message: failureMessage(outcome.failures)
+            )
+        }
+    }
+
+    private func removeWithAdmin(targets: [Plugin], generation: UUID) async {
+        statusText = "等待管理员授权…"
+
+        let result = await Task.detached(priority: .userInitiated) {
+            PrivilegedRemovalService.perform(targets: targets)
+        }.value
+
+        guard self.generation == generation else { return }
+
+        if result.cancelled {
+            isTrashing = false
+            statusText = "已取消，没有移动任何插件"
+            removalAlert = RemovalAlert(
+                title: "已取消管理员授权",
+                message: "没有移动任何插件。"
+            )
+            return
+        }
+
+        if let fatalMessage = result.fatalMessage {
+            isTrashing = false
+            statusText = "未移动插件"
+            var message = fatalMessage
+            if let batchDirectory = result.batchDirectory {
+                message += "\n\n中转目录：\(batchDirectory.path)"
+            }
+            removalAlert = RemovalAlert(title: "无法移动插件", message: message)
+            return
+        }
+
+        var failures = result.failures
+        let movedIDs = Set(result.moved.keys)
+
+        if !result.moved.isEmpty {
+            statusText = "正在放入废纸篓…"
+            let targetByID = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, $0) })
+
+            let trashFailures = await Task.detached(priority: .userInitiated) {
                 var failures: [TrashFailure] = []
 
-                for plugin in targets {
-                    let url = URL(fileURLWithPath: plugin.path)
-                    var resultingURL: NSURL?
-
+                for (pluginID, destinationURL) in result.moved {
                     do {
                         try FileManager.default.trashItem(
-                            at: url,
-                            resultingItemURL: &resultingURL
+                            at: destinationURL,
+                            resultingItemURL: nil
                         )
-                        succeeded.append(plugin.id)
                     } catch {
                         let nsError = error as NSError
+                        let plugin = targetByID[pluginID]
                         failures.append(
                             TrashFailure(
-                                name: "\(plugin.name) · \(plugin.format.rawValue)",
-                                path: plugin.path,
-                                reason: error.localizedDescription,
+                                name: plugin.map { "\($0.name) · \($0.format.rawValue)" } ?? pluginID,
+                                path: destinationURL.path,
+                                reason: "已从原目录移出，但未能放入废纸篓：\(error.localizedDescription)",
                                 code: "\(nsError.domain) \(nsError.code)"
                             )
                         )
                     }
                 }
 
-                return TrashOutcome(succeeded: succeeded, failures: failures)
+                return failures
             }.value
 
-            guard self.generation == currentGeneration else { return }
+            failures.append(contentsOf: trashFailures)
 
-            self.isTrashing = false
-
-            if !outcome.succeeded.isEmpty {
-                let removedIDs = Set(outcome.succeeded)
-                self.plugins.removeAll { removedIDs.contains($0.id) }
-                self.selectedIDs.subtract(removedIDs)
-
-                if !self.vendorFilter.isEmpty,
-                   !self.vendors.contains(where: { $0.name == self.vendorFilter }) {
-                    self.vendorFilter = ""
-                }
+            if let batchDirectory = result.batchDirectory {
+                removeIfEmptyDirectory(batchDirectory)
             }
-
-            if outcome.failures.isEmpty {
-                self.statusText = "已把 \(outcome.succeeded.count) 个格式移到废纸篓，可从废纸篓还原。"
-            } else {
-                self.trashReport = TrashFailureReport(failures: outcome.failures)
-                if outcome.succeeded.isEmpty {
-                    self.statusText = "未能移动：\(outcome.failures.count) 个格式"
-                } else {
-                    self.statusText = "已移动 \(outcome.succeeded.count) 个格式，另有 \(outcome.failures.count) 个失败。"
-                }
-            }
+        } else if let batchDirectory = result.batchDirectory {
+            removeIfEmptyDirectory(batchDirectory)
         }
+
+        isTrashing = false
+        removeSucceeded(Array(movedIDs))
+
+        if failures.isEmpty {
+            statusText = "已把 \(movedIDs.count) 个格式移到废纸篓，可从废纸篓还原。"
+            removalAlert = nil
+        } else {
+            statusText = movedIDs.isEmpty
+                ? "未能移动：\(failures.count) 个格式"
+                : "已移出 \(movedIDs.count) 个格式，另有 \(failures.count) 个失败。"
+            var message = failureMessage(failures)
+            if let batchDirectory = result.batchDirectory,
+               FileManager.default.fileExists(atPath: batchDirectory.path) {
+                message += "\n\n中转目录：\(batchDirectory.path)"
+            }
+            removalAlert = RemovalAlert(
+                title: movedIDs.isEmpty ? "无法移动插件" : "部分插件未能移动",
+                message: message
+            )
+        }
+    }
+
+    private func removeSucceeded(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        let removedIDs = Set(ids)
+        plugins.removeAll { removedIDs.contains($0.id) }
+        selectedIDs.subtract(removedIDs)
+
+        if !vendorFilter.isEmpty,
+           !vendors.contains(where: { $0.name == vendorFilter }) {
+            vendorFilter = ""
+        }
+    }
+
+    private func failureMessage(_ failures: [TrashFailure]) -> String {
+        failures.map(\.summary).joined(separator: "\n\n")
+    }
+
+    private func removeIfEmptyDirectory(_ directory: URL) {
+        guard let contents = try? FileManager.default.contentsOfDirectory(atPath: directory.path),
+              contents.isEmpty else {
+            return
+        }
+        try? FileManager.default.removeItem(at: directory)
     }
 }
